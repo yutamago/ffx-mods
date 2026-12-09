@@ -210,6 +210,8 @@ internal sealed unsafe class FrameHooks {
     private readonly Dictionary<nint, Matrix4x4> _rootDelta = [];
     // The bones the mod wrote into each instance between ticks (what the array held when it was last left).
     private readonly Dictionary<nint, Matrix4x4[]> _bonesWritten = [];
+    // The arrays _bonesWritten let go of at a tick, reused by the next drawn frame's write (no new array per tick).
+    private readonly SpareArrays<Matrix4x4> _bonesSpare = new();
     private readonly HashSet<nint> _bonesSeen = [];
     private readonly Matrix4x4* _world;
     private Matrix4x4[] _boneScratch = new Matrix4x4[256];
@@ -218,6 +220,7 @@ internal sealed unsafe class FrameHooks {
     private VoidFn? _nextClothUpload;
     private readonly Dictionary<nint, Matrix4x4> _drawnRoot = [];
     private readonly Dictionary<nint, (Matrix4x4 World, Vector4[] Vertices)> _clothWritten = [];
+    private readonly SpareArrays<Vector4> _clothSpare = new();
     private readonly HashSet<nint> _clothSeen = [];
     private Vector4[] _clothScratch = new Vector4[1024];
     private bool _clothRecord, _clothArmed, _clothBlend, _clothBones;
@@ -1038,8 +1041,10 @@ internal sealed unsafe class FrameHooks {
             _charMap = map;
             _chars.Clear();
             _bonesWritten.Clear();
+            _bonesSpare.Clear();
             _cloth.Clear();
             _clothWritten.Clear();
+            _clothSpare.Clear();
             if (!s.InterpolateCharacters) return false;
         }
         _chars.BeginTick();
@@ -1098,13 +1103,16 @@ internal sealed unsafe class FrameHooks {
             if (!Bones(inst[k], out Matrix4x4* bones, out int count)) continue;
             ulong id = CharacterHistory.Identity((uint)(nint)bones, (uint)count);
             ReadOnlySpan<Matrix4x4> now = new(bones, count);
-            if (_bonesWritten.Remove(inst[k], out Matrix4x4[]? written) && written.Length == count && now.SequenceEqual(written)) {
-                if (_boneScratch.Length < count) _boneScratch = new Matrix4x4[count];
-                Span<Matrix4x4> latest = _boneScratch.AsSpan(0, count);
-                if (_chars.TryLatestBones(inst[k], id, latest)) {
-                    latest.CopyTo(new Span<Matrix4x4>(bones, count));
-                    _chars.PushBones(inst[k], id, latest);
-                    continue;
+            if (_bonesWritten.Remove(inst[k], out Matrix4x4[]? written)) {
+                _bonesSpare.Park(inst[k], written);
+                if (written.Length == count && now.SequenceEqual(written)) {
+                    if (_boneScratch.Length < count) _boneScratch = new Matrix4x4[count];
+                    Span<Matrix4x4> latest = _boneScratch.AsSpan(0, count);
+                    if (_chars.TryLatestBones(inst[k], id, latest)) {
+                        latest.CopyTo(new Span<Matrix4x4>(bones, count));
+                        _chars.PushBones(inst[k], id, latest);
+                        continue;
+                    }
                 }
             }
             _chars.PushBones(inst[k], id, now);
@@ -1204,6 +1212,7 @@ internal sealed unsafe class FrameHooks {
                 if (!_bonesSeen.Contains(k)) _bonesWritten.Remove(k);
             }
         }
+        if (_bonesSpare.Count > _bonesSeen.Count) _bonesSpare.KeepOnly(_bonesSeen);
     }
 
     private void WriteInstanceBones(nint inst, double alpha, bool lerp) {
@@ -1213,12 +1222,13 @@ internal sealed unsafe class FrameHooks {
         Span<Matrix4x4> scratch = _boneScratch.AsSpan(0, count);
         if (lerp && _chars.TryBones(inst, id, alpha, scratch)) {
             scratch.CopyTo(new Span<Matrix4x4>(bones, count));
-            if (!_bonesWritten.TryGetValue(inst, out Matrix4x4[]? written) || written.Length != count) _bonesWritten[inst] = written = new Matrix4x4[count];
+            if (!_bonesWritten.TryGetValue(inst, out Matrix4x4[]? written) || written.Length != count) _bonesWritten[inst] = written = _bonesSpare.Take(inst, count);
             scratch.CopyTo(written);
         }
-        else if (_bonesWritten.Remove(inst) && _chars.TryLatestBones(inst, id, scratch)) {
+        else if (_bonesWritten.Remove(inst, out Matrix4x4[]? dropped)) {
+            _bonesSpare.Park(inst, dropped);
             // Not interpolated now (a warp, the setting off): the tick's own bones again.
-            scratch.CopyTo(new Span<Matrix4x4>(bones, count));
+            if (_chars.TryLatestBones(inst, id, scratch)) scratch.CopyTo(new Span<Matrix4x4>(bones, count));
         }
     }
 
@@ -1429,8 +1439,9 @@ internal sealed unsafe class FrameHooks {
                 Matrix4x4* world = (Matrix4x4*)mesh;
                 Span<Vector4> latest = ClothScratch(count);
                 Matrix4x4 local;
-                if (_clothWritten.Remove(mesh, out (Matrix4x4 World, Vector4[] Vertices) written)
-                    && _cloth.TryLatest(mesh, id, out Matrix4x4 latestLocal, latest)) {
+                bool wrote = _clothWritten.Remove(mesh, out (Matrix4x4 World, Vector4[] Vertices) written);
+                if (wrote) _clothSpare.Park(mesh, written.Vertices);
+                if (wrote && _cloth.TryLatest(mesh, id, out Matrix4x4 latestLocal, latest)) {
                     if (written.Vertices.Length == count && live.SequenceEqual(written.Vertices)) latest.CopyTo(live);
                     if (*world == written.World) {
                         local = latestLocal;
@@ -1502,6 +1513,7 @@ internal sealed unsafe class FrameHooks {
                 if (!_clothSeen.Contains(k)) _clothWritten.Remove(k);
             }
         }
+        if (_clothSpare.Count > _clothSeen.Count) _clothSpare.KeepOnly(_clothSeen);
     }
 
     private void WriteMesh(nint mesh, ulong id, Span<Vector4> live, int serial, double alpha, bool lerp, bool bones, in Matrix4x4 root, in Matrix4x4 drawn) {
@@ -1518,15 +1530,18 @@ internal sealed unsafe class FrameHooks {
             // along with the character.
             else if (!ClothHistory.Local(*world, root, out local)) return;
             *world = ClothHistory.World(local, drawn);
-            if (!_clothWritten.TryGetValue(mesh, out (Matrix4x4 World, Vector4[] Vertices) w) || w.Vertices.Length != count) w.Vertices = new Vector4[count];
+            if (!_clothWritten.TryGetValue(mesh, out (Matrix4x4 World, Vector4[] Vertices) w) || w.Vertices.Length != count) w.Vertices = _clothSpare.Take(mesh, count);
             live.CopyTo(w.Vertices);
             w.World = *world;
             _clothWritten[mesh] = w;
         }
-        else if (_clothWritten.Remove(mesh) && _cloth.TryLatest(mesh, id, out Matrix4x4 latest, scratch)) {
+        else if (_clothWritten.Remove(mesh, out (Matrix4x4 World, Vector4[] Vertices) dropped)) {
+            _clothSpare.Park(mesh, dropped.Vertices);
             // Not between ticks now (a warp, the setting off): the tick's own cloth again.
-            scratch.CopyTo(live);
-            *world = ClothHistory.World(latest, root);
+            if (_cloth.TryLatest(mesh, id, out Matrix4x4 latest, scratch)) {
+                scratch.CopyTo(live);
+                *world = ClothHistory.World(latest, root);
+            }
         }
     }
 

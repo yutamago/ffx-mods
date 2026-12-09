@@ -39,6 +39,7 @@
         <Compile Include="../../mods/enhancements/fps-unlock/ClothInterpolator.cs" Link="mod/ClothInterpolator.cs" />
         <Compile Include="../../mods/enhancements/fps-unlock/WorldMatrixLog.cs" Link="mod/WorldMatrixLog.cs" />
         <Compile Include="../../mods/enhancements/fps-unlock/ObjectInterpolator.cs" Link="mod/ObjectInterpolator.cs" />
+        <Compile Include="../../mods/enhancements/fps-unlock/SpareArrays.cs" Link="mod/SpareArrays.cs" />
         <Compile Include="../../mods/shared/MiniToml.cs" Link="mods/shared/MiniToml.cs" />
         <Compile Include="../../mods/shared/ModSettings.cs" Link="mods/shared/ModSettings.cs" />
     </ItemGroup>
